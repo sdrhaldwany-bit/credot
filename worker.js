@@ -136,7 +136,9 @@ export default {
    await env.CREDOT_DB.prepare("INSERT INTO users(discord_id,username,avatar_hash) VALUES(?,?,?) ON CONFLICT(discord_id) DO UPDATE SET username=excluded.username,avatar_hash=excluded.avatar_hash").bind(user.id,user.username,user.avatar||null).run();
    await env.CREDOT_DB.prepare("INSERT INTO wallets(discord_id,balance) VALUES(?,0) ON CONFLICT(discord_id) DO NOTHING").bind(user.id).run();
    const signed=await sign({id:user.id,username:user.username,avatar:user.avatar||null,exp:Date.now()+604800000},env.DISCORD_CLIENT_SECRET);
-   return redirect(ORIGIN,{ "Set-Cookie":makeSessionCookie(signed)+", "+STATE_COOKIE+"=; HttpOnly; Secure; SameSite=Lax; Path=/api/auth; Max-Age=0" });
+   const response=redirect(ORIGIN,{ "Set-Cookie":makeSessionCookie(signed) });
+   response.headers.append("Set-Cookie",STATE_COOKIE+"=; HttpOnly; Secure; SameSite=Lax; Path=/api/auth; Max-Age=0");
+   return response;
   }
   if(path==="/api/auth/logout"&&request.method==="POST") return new Response(JSON.stringify({ok:true}),{headers:{...headers(ORIGIN),"Set-Cookie":clearSession}});
   if(path==="/api/me"&&request.method==="GET") {
@@ -148,6 +150,29 @@ export default {
    const s=await session(request,env); if(!s) return json({error:"Unauthorized"},401);
    const w=await env.CREDOT_DB.prepare("SELECT balance,updated_at FROM wallets WHERE discord_id=?").bind(s.id).first();
    return json({balance:w?.balance||0,currency:"CR",updatedAt:w?.updated_at||null});
+  }
+  if(path==="/api/transfer"&&request.method==="POST") {
+   const s=await session(request,env); if(!s) return json({error:"Unauthorized"},401);
+   let body; try { body=await request.json(); } catch { return json({error:"Invalid JSON"},400); }
+   const target=String(body.recipient||"").trim(), amount=Number(body.amount);
+   if(!/^\\d{17,20}$/.test(target)||target===s.id||!Number.isSafeInteger(amount)||amount<1||amount>1000000) return json({error:"بيانات التحويل غير صحيحة."},400);
+   await env.CREDOT_DB.prepare("INSERT INTO users(discord_id,username) VALUES(?,?) ON CONFLICT(discord_id) DO NOTHING").bind(target,"Discord member").run();
+   await env.CREDOT_DB.prepare("INSERT INTO wallets(discord_id,balance) VALUES(?,0) ON CONFLICT(discord_id) DO NOTHING").bind(target).run();
+   const id=crypto.randomUUID();
+   const result=await env.CREDOT_DB.batch([
+    env.CREDOT_DB.prepare("UPDATE wallets SET balance=balance-?,updated_at=datetime('now') WHERE discord_id=? AND balance>=?").bind(amount,s.id,amount),
+    env.CREDOT_DB.prepare("INSERT INTO ledger(id,idempotency_key,from_discord_id,to_discord_id,amount,kind,reference) SELECT ?,?,?,?,?,'transfer','web' WHERE changes()=1").bind(id,"web-transfer:"+id,s.id,target,amount),
+    env.CREDOT_DB.prepare("UPDATE wallets SET balance=balance+?,updated_at=datetime('now') WHERE discord_id=? AND EXISTS(SELECT 1 FROM ledger WHERE id=?)").bind(amount,target,id)
+   ]);
+   const ok=(result?.[1]?.meta?.changes||0)>0;
+   if(!ok) return json({error:"رصيدك غير كافٍ."},409);
+   const w=await env.CREDOT_DB.prepare("SELECT balance FROM wallets WHERE discord_id=?").bind(s.id).first();
+   return json({ok:true,balance:w?.balance||0,currency:"CR"});
+  }
+  if(path==="/api/activity"&&request.method==="GET") {
+   const s=await session(request,env); if(!s) return json({error:"Unauthorized"},401);
+   const rows=await env.CREDOT_DB.prepare("SELECT id,from_discord_id,to_discord_id,amount,kind,reference,created_at FROM ledger WHERE from_discord_id=? OR to_discord_id=? ORDER BY created_at DESC LIMIT 30").bind(s.id,s.id).all();
+   return json({items:rows.results||[]});
   }
   if(path==="/api/discord/interactions"&&request.method==="POST") return discordInteraction(request,env);
   if(path.startsWith("/api/")) return json({error:"Not found"},404);
