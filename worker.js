@@ -3,6 +3,7 @@ const API = "https://credot-api.sdrhaldwane.workers.dev";
 const COOKIE = "credot_session";
 const STATE_COOKIE = "credot_oauth_state";
 const enc = new TextEncoder();
+const hexBytes = (hex) => Uint8Array.from(hex.match(/.{2}/g)||[],x=>parseInt(x,16));
 const b64u = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/=/g,"").replace(/\+/g,"-").replace(/\//g,"_");
 const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g,"+").replace(/_/g,"/") + "=".repeat((4-s.length%4)%4)), c=>c.charCodeAt(0));
 const cookie = (req,name) => (req.headers.get("Cookie")||"").split(";").map(x=>x.trim()).find(x=>x.startsWith(name+"="))?.slice(name.length+1);
@@ -31,9 +32,10 @@ async function discordInteraction(request,env) {
  const sig=request.headers.get("X-Signature-Ed25519"), ts=request.headers.get("X-Signature-Timestamp");
  const raw=await request.text();
  if(!sig||!ts) return new Response("bad request",{status:400});
+ if(Math.abs(Date.now()/1000-Number(ts))>300) return new Response("stale request",{status:401});
  try {
-  const key=await crypto.subtle.importKey("raw",unb64u(env.DISCORD_PUBLIC_KEY),{name:"Ed25519"},false,["verify"]);
-  const valid=await crypto.subtle.verify({name:"Ed25519"},key,unb64u(sig),enc.encode(ts+raw));
+  const key=await crypto.subtle.importKey("raw",hexBytes(env.DISCORD_PUBLIC_KEY),{name:"Ed25519"},false,["verify"]);
+  const valid=await crypto.subtle.verify({name:"Ed25519"},key,hexBytes(sig),enc.encode(ts+raw));
   if(!valid) return new Response("invalid signature",{status:401});
  } catch { return new Response("signature verification failed",{status:401}); }
  const i=JSON.parse(raw);
