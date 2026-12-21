@@ -155,7 +155,7 @@ export default {
    const s=await session(request,env); if(!s) return json({error:"Unauthorized"},401);
    let body; try { body=await request.json(); } catch { return json({error:"Invalid JSON"},400); }
    const target=String(body.recipient||"").trim(), amount=Number(body.amount);
-   if(!/^\\d{17,20}$/.test(target)||target===s.id||!Number.isSafeInteger(amount)||amount<1||amount>1000000) return json({error:"بيانات التحويل غير صحيحة."},400);
+   if(!/^[0-9]{17,20}$/.test(target)||target===s.id||!Number.isSafeInteger(amount)||amount<1||amount>1000000) return json({error:"بيانات التحويل غير صحيحة."},400);
    await env.CREDOT_DB.prepare("INSERT INTO users(discord_id,username) VALUES(?,?) ON CONFLICT(discord_id) DO NOTHING").bind(target,"Discord member").run();
    await env.CREDOT_DB.prepare("INSERT INTO wallets(discord_id,balance) VALUES(?,0) ON CONFLICT(discord_id) DO NOTHING").bind(target).run();
    const id=crypto.randomUUID();
