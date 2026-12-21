@@ -1,14 +1,128 @@
-const cors = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Methods": "GET,POST,OPTIONS", "Access-Control-Allow-Headers": "Content-Type,Authorization", "Content-Type": "application/json; charset=utf-8" };
-const json = (data, status=200) => new Response(JSON.stringify(data), {status,headers:cors});
+const ORIGIN = "https://credot.pages.dev";
+const API = "https://credot-api.sdrhaldwane.workers.dev";
+const COOKIE = "credot_session";
+const STATE_COOKIE = "credot_oauth_state";
+const enc = new TextEncoder();
+const b64u = (bytes) => btoa(String.fromCharCode(...new Uint8Array(bytes))).replace(/=/g,"").replace(/\+/g,"-").replace(/\//g,"_");
+const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g,"+").replace(/_/g,"/") + "=".repeat((4-s.length%4)%4)), c=>c.charCodeAt(0));
+const cookie = (req,name) => (req.headers.get("Cookie")||"").split(";").map(x=>x.trim()).find(x=>x.startsWith(name+"="))?.slice(name.length+1);
+const headers = (origin) => ({ "Content-Type":"application/json; charset=utf-8", "Access-Control-Allow-Origin": origin===ORIGIN?ORIGIN:ORIGIN, "Access-Control-Allow-Credentials":"true", "Vary":"Origin", "Access-Control-Allow-Headers":"Content-Type", "Access-Control-Allow-Methods":"GET,POST,OPTIONS" });
+const json = (data,status=200,extra={}) => new Response(JSON.stringify(data),{status,headers:{...headers(ORIGIN),...extra}});
+const sign = async (payload,secret) => {
+ const key=await crypto.subtle.importKey("raw",enc.encode(secret),{name:"HMAC",hash:"SHA-256"},false,["sign"]);
+ const body=b64u(enc.encode(JSON.stringify(payload)));
+ const sig=b64u(await crypto.subtle.sign("HMAC",key,enc.encode(body)));
+ return body+"."+sig;
+};
+const verify = async (token,secret) => {
+ if(!token||!token.includes(".")) return null;
+ const [body,sig]=token.split(".");
+ const key=await crypto.subtle.importKey("raw",enc.encode(secret),{name:"HMAC",hash:"SHA-256"},false,["verify"]);
+ const ok=await crypto.subtle.verify("HMAC",key,unb64u(sig),enc.encode(body));
+ if(!ok) return null;
+ const p=JSON.parse(new TextDecoder().decode(unb64u(body)));
+ return p.exp>Date.now()?p:null;
+};
+const session = async (req,env) => verify(cookie(req,COOKIE),env.DISCORD_CLIENT_SECRET);
+const makeSessionCookie = (v) => COOKIE+"="+v+"; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=604800";
+const clearSession = COOKIE+"=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0";
+const redirect = (url,headers={}) => new Response(null,{status:302,headers:{Location:url,...headers}});
+async function discordInteraction(request,env) {
+ const sig=request.headers.get("X-Signature-Ed25519"), ts=request.headers.get("X-Signature-Timestamp");
+ const raw=await request.text();
+ if(!sig||!ts) return new Response("bad request",{status:400});
+ try {
+  const key=await crypto.subtle.importKey("raw",unb64u(env.DISCORD_PUBLIC_KEY),{name:"Ed25519"},false,["verify"]);
+  const valid=await crypto.subtle.verify({name:"Ed25519"},key,unb64u(sig),enc.encode(ts+raw));
+  if(!valid) return new Response("invalid signature",{status:401});
+ } catch { return new Response("signature verification failed",{status:401}); }
+ const i=JSON.parse(raw);
+ if(i.type===1) return Response.json({type:1});
+ if(i.type!==2) return Response.json({type:4,data:{content:"Unsupported interaction.",flags:64}});
+ const name=i.data?.name, uid=i.member?.user?.id||i.user?.id;
+ if(!uid) return Response.json({type:4,data:{content:"تعذر تحديد حسابك.",flags:64}});
+ const ensure=async()=> {
+  const u=i.member?.user||i.user;
+  await env.CREDOT_DB.prepare("INSERT INTO users(discord_id,username,avatar_hash) VALUES(?,?,?) ON CONFLICT(discord_id) DO UPDATE SET username=excluded.username,avatar_hash=excluded.avatar_hash").bind(uid,u.username||"",u.avatar||null).run();
+  await env.CREDOT_DB.prepare("INSERT INTO wallets(discord_id,balance) VALUES(?,0) ON CONFLICT(discord_id) DO NOTHING").bind(uid).run();
+ };
+ await ensure();
+ if(name==="balance") {
+  const w=await env.CREDOT_DB.prepare("SELECT balance FROM wallets WHERE discord_id=?").bind(uid).first();
+  return Response.json({type:4,data:{content:"رصيدك: **"+(w?.balance||0)+" CR**",flags:64}});
+ }
+ if(name==="daily") {
+  const today=new Date().toISOString().slice(0,10), id=crypto.randomUUID();
+  const result=await env.CREDOT_DB.batch([
+   env.CREDOT_DB.prepare("INSERT OR IGNORE INTO daily_claims(discord_id,claim_date) VALUES(?,?)").bind(uid,today),
+   env.CREDOT_DB.prepare("INSERT INTO ledger(id,idempotency_key,from_discord_id,to_discord_id,amount,kind,reference) SELECT ?,?,?,?,100,'grant','daily' WHERE changes()=1").bind(id,"daily:"+uid+":"+today,null,uid),
+   env.CREDOT_DB.prepare("UPDATE wallets SET balance=balance+100,updated_at=datetime('now') WHERE discord_id=? AND EXISTS(SELECT 1 FROM ledger WHERE id=?)").bind(uid,id)
+  ]);
+  const claimed=(result?.[1]?.meta?.changes||0)>0;
+  const w=await env.CREDOT_DB.prepare("SELECT balance FROM wallets WHERE discord_id=?").bind(uid).first();
+  return Response.json({type:4,data:{content:claimed?"استلمت 100 CR! رصيدك الآن **"+w.balance+" CR**":"استلمت مكافأة اليوم مسبقاً. رصيدك **"+(w?.balance||0)+" CR**",flags:64}});
+ }
+ if(name==="transfer") {
+  const opts=i.data.options||[], target=opts.find(x=>x.name==="member")?.value, amount=Number(opts.find(x=>x.name==="amount")?.value);
+  if(!target||!Number.isSafeInteger(amount)||amount<1||amount>1000000||target===uid) return Response.json({type:4,data:{content:"بيانات التحويل غير صحيحة. الحد 1 إلى 1,000,000 CR.",flags:64}});
+  const member=opts.find(x=>x.name==="member")?.user;
+  await env.CREDOT_DB.prepare("INSERT INTO users(discord_id,username) VALUES(?,?) ON CONFLICT(discord_id) DO NOTHING").bind(target,member?.username||"").run();
+  await env.CREDOT_DB.prepare("INSERT INTO wallets(discord_id,balance) VALUES(?,0) ON CONFLICT(discord_id) DO NOTHING").bind(target).run();
+  const id=crypto.randomUUID(), idem="transfer:"+id;
+  const result=await env.CREDOT_DB.batch([
+   env.CREDOT_DB.prepare("UPDATE wallets SET balance=balance-?,updated_at=datetime('now') WHERE discord_id=? AND balance>=?").bind(amount,uid,amount),
+   env.CREDOT_DB.prepare("INSERT INTO ledger(id,idempotency_key,from_discord_id,to_discord_id,amount,kind) SELECT ?,?,?,?,?,'transfer' WHERE changes()=1").bind(id,idem,uid,target,amount),
+   env.CREDOT_DB.prepare("UPDATE wallets SET balance=balance+?,updated_at=datetime('now') WHERE discord_id=? AND EXISTS(SELECT 1 FROM ledger WHERE id=?)").bind(amount,target,id)
+  ]);
+  const ok=(result?.[1]?.meta?.changes||0)>0;
+  return Response.json({type:4,data:{content:ok?"تم تحويل **"+amount+" CR** بنجاح.":"رصيدك غير كافٍ لإتمام التحويل.",flags:64}});
+ }
+ return Response.json({type:4,data:{content:"الأمر غير معروف.",flags:64}});
+}
 export default {
- async fetch(request, env) {
-  const url = new URL(request.url);
-  if (request.method === "OPTIONS") return new Response(null,{status:204,headers:cors});
-  if (url.pathname === "/api/health" && request.method === "GET") {
-   try { const row = await env.CREDOT_DB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='wallets'").first(); return json({ok:true,service:"CREDOT API",database:!!row,currency:"CR",mode:"setup",note:"Discord OAuth is not configured yet"}); }
-   catch(e) { return json({ok:false,error:"Database unavailable"},503); }
+ async fetch(request,env) {
+  const url=new URL(request.url), path=url.pathname;
+  if(request.method==="OPTIONS") return new Response(null,{status:204,headers:headers(ORIGIN)});
+  if(path==="/api/health"&&request.method==="GET") {
+   try {
+    const row=await env.CREDOT_DB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='wallets'").first();
+    const ready=!!(env.DISCORD_CLIENT_ID&&env.DISCORD_CLIENT_SECRET&&env.CREDOT_DB);
+    return json({ok:true,service:"CREDOT API",database:!!row,currency:"CR",mode:ready?"oauth_ready":"setup",discordInteractions:!!env.DISCORD_PUBLIC_KEY});
+   } catch { return json({ok:false,error:"Database unavailable"},503); }
   }
-  if (url.pathname.startsWith("/api/")) return json({error:"Authentication and Discord OAuth setup are required before wallet operations are enabled."},503);
-  return new Response("CREDOT API is online.",{headers:{"content-type":"text/plain; charset=utf-8"}});
+  if(path==="/api/auth/login"&&request.method==="GET") {
+   const state=b64u(crypto.getRandomValues(new Uint8Array(24)));
+   const params=new URLSearchParams({client_id:env.DISCORD_CLIENT_ID,redirect_uri:API+"/api/auth/callback",response_type:"code",scope:"identify"});
+   return redirect("https://discord.com/oauth2/authorize?"+params.toString(),{ "Set-Cookie":STATE_COOKIE+"="+state+"; HttpOnly; Secure; SameSite=Lax; Path=/api/auth; Max-Age=600" });
+  }
+  if(path==="/api/auth/callback"&&request.method==="GET") {
+   const code=url.searchParams.get("code"), state=url.searchParams.get("state"), saved=cookie(request,STATE_COOKIE);
+   if(!code||!state||!saved||state!==saved) return new Response("OAuth state check failed. Return to CREDOT and try again.",{status:400});
+   const form=new URLSearchParams({client_id:env.DISCORD_CLIENT_ID,client_secret:env.DISCORD_CLIENT_SECRET,grant_type:"authorization_code",code,redirect_uri:API+"/api/auth/callback"});
+   const tokenRes=await fetch("https://discord.com/api/oauth2/token",{method:"POST",headers:{"Content-Type":"application/x-www-form-urlencoded"},body:form});
+   if(!tokenRes.ok) return new Response("Discord sign-in failed. Please try again.",{status:400});
+   const token=await tokenRes.json();
+   const userRes=await fetch("https://discord.com/api/users/@me",{headers:{Authorization:"Bearer "+token.access_token}});
+   if(!userRes.ok) return new Response("Could not retrieve your Discord profile.",{status:400});
+   const user=await userRes.json();
+   await env.CREDOT_DB.prepare("INSERT INTO users(discord_id,username,avatar_hash) VALUES(?,?,?) ON CONFLICT(discord_id) DO UPDATE SET username=excluded.username,avatar_hash=excluded.avatar_hash").bind(user.id,user.username,user.avatar||null).run();
+   await env.CREDOT_DB.prepare("INSERT INTO wallets(discord_id,balance) VALUES(?,0) ON CONFLICT(discord_id) DO NOTHING").bind(user.id).run();
+   const signed=await sign({id:user.id,username:user.username,avatar:user.avatar||null,exp:Date.now()+604800000},env.DISCORD_CLIENT_SECRET);
+   return redirect(ORIGIN,{ "Set-Cookie":makeSessionCookie(signed)+", "+STATE_COOKIE+"=; HttpOnly; Secure; SameSite=Lax; Path=/api/auth; Max-Age=0" });
+  }
+  if(path==="/api/auth/logout"&&request.method==="POST") return new Response(JSON.stringify({ok:true}),{headers:{...headers(ORIGIN),"Set-Cookie":clearSession}});
+  if(path==="/api/me"&&request.method==="GET") {
+   const s=await session(request,env); if(!s) return json({authenticated:false},401);
+   const w=await env.CREDOT_DB.prepare("SELECT balance FROM wallets WHERE discord_id=?").bind(s.id).first();
+   return json({authenticated:true,user:{id:s.id,username:s.username,avatar:s.avatar},wallet:{balance:w?.balance||0,currency:"CR"}});
+  }
+  if(path==="/api/wallet"&&request.method==="GET") {
+   const s=await session(request,env); if(!s) return json({error:"Unauthorized"},401);
+   const w=await env.CREDOT_DB.prepare("SELECT balance,updated_at FROM wallets WHERE discord_id=?").bind(s.id).first();
+   return json({balance:w?.balance||0,currency:"CR",updatedAt:w?.updated_at||null});
+  }
+  if(path==="/api/discord/interactions"&&request.method==="POST") return discordInteraction(request,env);
+  if(path.startsWith("/api/")) return json({error:"Not found"},404);
+  return new Response("CREDOT API is online.",{headers:{"Content-Type":"text/plain; charset=utf-8"}});
  }
 };
