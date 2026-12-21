@@ -33,7 +33,7 @@ async function submitTransfer(){
  if(!credotUser){toast('سجّل الدخول عبر Discord أولاً');return}
  const recipient=document.getElementById('recipient').value.trim();
  const amount=Number(document.getElementById('value').value);
- if(!/^\\d{17,20}$/.test(recipient)||!Number.isSafeInteger(amount)||amount<1){toast('أدخل معرّف Discord ومبلغاً صحيحاً');return}
+ if(!/^[0-9]{17,20}$/.test(recipient)||!Number.isSafeInteger(amount)||amount<1){toast('أدخل معرّف Discord ومبلغاً صحيحاً');return}
  const btn=document.querySelector('#modal .primary');btn.disabled=true;btn.textContent='جارٍ التحويل...';
  try{
   const r=await fetch(API+'/api/transfer',{method:'POST',credentials:'include',headers:{'Content-Type':'application/json'},body:JSON.stringify({recipient,amount})});
