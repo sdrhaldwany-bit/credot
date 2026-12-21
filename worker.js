@@ -82,9 +82,7 @@ async function discordInteraction(request,env) {
  return Response.json({type:4,data:{content:"الأمر غير معروف.",flags:64}});
 }
 async function ensureCommands(env) {
- if (!env.DISCORD_BOT_TOKEN || !env.DISCORD_CLIENT_ID) return;
- const done=await env.CREDOT_DB.prepare("SELECT value FROM _cf_KV WHERE key=?").bind("discord_commands_registered").first();
- if(done) return;
+ if (!env.DISCORD_BOT_TOKEN || !env.DISCORD_CLIENT_ID) return {ok:false,reason:"missing_discord_credentials"};
  const commands=[
   {name:"balance",description:"عرض رصيد محفظتك"},
   {name:"daily",description:"استلام مكافأتك اليومية"},
@@ -93,19 +91,31 @@ async function ensureCommands(env) {
    {type:4,name:"amount",description:"عدد CR",required:true,min_value:1,max_value:1000000}
   ]}
  ];
- const res=await fetch("https://discord.com/api/v10/applications/"+env.DISCORD_CLIENT_ID+"/commands",{method:"PUT",headers:{"Authorization":"Bot "+env.DISCORD_BOT_TOKEN,"Content-Type":"application/json"},body:JSON.stringify(commands)});
- if(res.ok) await env.CREDOT_DB.prepare("INSERT OR REPLACE INTO _cf_KV(key,value) VALUES(?,?)").bind("discord_commands_registered","1").run();
+ const res=await fetch("https://discord.com/api/v10/applications/"+env.DISCORD_CLIENT_ID+"/commands",{
+  method:"PUT",headers:{"Authorization":"Bot "+env.DISCORD_BOT_TOKEN,"Content-Type":"application/json"},body:JSON.stringify(commands)
+ });
+ const raw=await res.text();
+ if(!res.ok) {
+  let detail="Discord rejected command registration";
+  try { const data=JSON.parse(raw); detail=data.message||detail; } catch {}
+  return {ok:false,status:res.status,error:detail};
+ }
+ let registered=[];
+ try { registered=JSON.parse(raw); } catch {}
+ return {ok:true,count:Array.isArray(registered)?registered.length:commands.length,names:Array.isArray(registered)?registered.map(x=>x.name):commands.map(x=>x.name)};
 }
 export default {
  async fetch(request,env) {
   const url=new URL(request.url), path=url.pathname;
-  try { await ensureCommands(env); } catch (e) { /* retry on next request */ }
   if(request.method==="OPTIONS") return new Response(null,{status:204,headers:headers(ORIGIN)});
   if(path==="/api/health"&&request.method==="GET") {
    try {
     const row=await env.CREDOT_DB.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='wallets'").first();
     const ready=!!(env.DISCORD_CLIENT_ID&&env.DISCORD_CLIENT_SECRET&&env.CREDOT_DB);
-    return json({ok:true,service:"CREDOT API",database:!!row,currency:"CR",mode:ready?"oauth_ready":"setup",discordInteractions:!!env.DISCORD_PUBLIC_KEY});
+    let discordCommands;
+    try { discordCommands=await ensureCommands(env); }
+    catch (e) { discordCommands={ok:false,error:"registration_request_failed"}; }
+    return json({ok:true,service:"CREDOT API",database:!!row,currency:"CR",mode:ready?"oauth_ready":"setup",discordInteractions:!!env.DISCORD_PUBLIC_KEY,discordCommands});
    } catch { return json({ok:false,error:"Database unavailable"},503); }
   }
   if(path==="/api/auth/login"&&request.method==="GET") {
