@@ -24,8 +24,8 @@ const verify = async (token,secret) => {
  return p.exp>Date.now()?p:null;
 };
 const session = async (req,env) => verify(cookie(req,COOKIE),env.DISCORD_CLIENT_SECRET);
-const makeSessionCookie = (v) => COOKIE+"="+v+"; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=604800";
-const clearSession = COOKIE+"=; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=0";
+const makeSessionCookie = (v) => COOKIE+"="+v+"; HttpOnly; Secure; SameSite=None; Path=/; Max-Age=604800";
+const clearSession = COOKIE+"=; HttpOnly; Secure; SameSite=None; Path=/; Max-Age=0";
 const redirect = (url,headers={}) => new Response(null,{status:302,headers:{Location:url,...headers}});
 async function discordInteraction(request,env) {
  const sig=request.headers.get("X-Signature-Ed25519"), ts=request.headers.get("X-Signature-Timestamp");
