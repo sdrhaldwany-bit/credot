@@ -28,6 +28,18 @@ const session = async (req,env) => verify(cookie(req,COOKIE),env.DISCORD_CLIENT_
 const makeSessionCookie = (v) => COOKIE+"="+v+"; HttpOnly; Secure; SameSite=None; Path=/; Max-Age=604800";
 const clearSession = COOKIE+"=; HttpOnly; Secure; SameSite=None; Path=/; Max-Age=0";
 const redirect = (url,headers={}) => new Response(null,{status:302,headers:{Location:url,...headers}});
+async function ensureWallet(env,user) {
+ const uid=String(user.id);
+ await env.CREDOT_DB.prepare("INSERT INTO users(discord_id,username,avatar_hash) VALUES(?,?,?) ON CONFLICT(discord_id) DO UPDATE SET username=excluded.username,avatar_hash=COALESCE(excluded.avatar_hash,users.avatar_hash)").bind(uid,user.username||"Discord user",user.avatar||null).run();
+ await env.CREDOT_DB.prepare("INSERT INTO wallets(discord_id,balance) VALUES(?,0) ON CONFLICT(discord_id) DO NOTHING").bind(uid).run();
+ const grantId=crypto.randomUUID();
+ await env.CREDOT_DB.batch([
+  env.CREDOT_DB.prepare("INSERT INTO ledger(id,idempotency_key,to_discord_id,amount,kind,reference) VALUES(?,? ,?,1000,'grant','welcome') ON CONFLICT(idempotency_key) DO NOTHING").bind(grantId,"welcome:"+uid,uid),
+  env.CREDOT_DB.prepare("UPDATE wallets SET balance=balance+1000,updated_at=datetime('now') WHERE discord_id=? AND EXISTS(SELECT 1 FROM ledger WHERE id=?)").bind(uid,grantId)
+ ]);
+ const wallet=await env.CREDOT_DB.prepare("SELECT balance FROM wallets WHERE discord_id=?").bind(uid).first();
+ return wallet?.balance||0;
+}
 async function discordInteraction(request,env) {
  const sig=request.headers.get("X-Signature-Ed25519"), ts=request.headers.get("X-Signature-Timestamp");
  const raw=await request.text();
@@ -40,55 +52,48 @@ async function discordInteraction(request,env) {
  } catch { return new Response("signature verification failed",{status:401}); }
  const i=JSON.parse(raw);
  if(i.type===1) return Response.json({type:1});
- if(i.type!==2) return Response.json({type:4,data:{content:"Unsupported interaction.",flags:64}});
- const name=i.data?.name, uid=i.member?.user?.id||i.user?.id;
+ if(i.type!==2) return Response.json({type:4,data:{content:"هذا التفاعل غير مدعوم.",flags:64}});
+ const name=i.data?.name, actor=i.member?.user||i.user, uid=actor?.id;
  if(!uid) return Response.json({type:4,data:{content:"تعذر تحديد حسابك.",flags:64}});
- const ensure=async()=> {
-  const u=i.member?.user||i.user;
-  await env.CREDOT_DB.prepare("INSERT INTO users(discord_id,username,avatar_hash) VALUES(?,?,?) ON CONFLICT(discord_id) DO UPDATE SET username=excluded.username,avatar_hash=excluded.avatar_hash").bind(uid,u.username||"",u.avatar||null).run();
-  await env.CREDOT_DB.prepare("INSERT INTO wallets(discord_id,balance) VALUES(?,0) ON CONFLICT(discord_id) DO NOTHING").bind(uid).run();
- };
- await ensure();
- if(name==="balance") {
-  const w=await env.CREDOT_DB.prepare("SELECT balance FROM wallets WHERE discord_id=?").bind(uid).first();
-  return Response.json({type:4,data:{content:"رصيدك: **"+(w?.balance||0)+" CR**",flags:64}});
+ try {
+  const balance=await ensureWallet(env,actor);
+  if(name==="balance") {
+   return Response.json({type:4,data:{content:"رصيدك في CREDOT: **"+balance.toLocaleString("en-US")+" CR**\n🎁 مكافأة البداية: 1,000 CR لكل مستخدم مرة واحدة فقط.",flags:64}});
+  }
+  if(name==="transfer") {
+   const opts=i.data.options||[];
+   const target=String(opts.find(x=>x.name==="member")?.value||"");
+   const amount=Number(opts.find(x=>x.name==="amount")?.value);
+   if(!/^[0-9]{17,20}$/.test(target)||target===uid||!Number.isSafeInteger(amount)||amount<1||amount>1000000) {
+    return Response.json({type:4,data:{content:"اختر عضواً صحيحاً وحدد مبلغاً بين 1 و1,000,000 CR.",flags:64}});
+   }
+   const recipient=i.data.resolved?.users?.[target]||{id:target,username:"Discord user"};
+   await ensureWallet(env,recipient);
+   const id=crypto.randomUUID();
+   const result=await env.CREDOT_DB.batch([
+    env.CREDOT_DB.prepare("UPDATE wallets SET balance=balance-?,updated_at=datetime('now') WHERE discord_id=? AND balance>=?").bind(amount,uid,amount),
+    env.CREDOT_DB.prepare("INSERT INTO ledger(id,idempotency_key,from_discord_id,to_discord_id,amount,kind,reference) SELECT ?,?,?,?,?,'transfer','discord' WHERE changes()=1").bind(id,"discord-transfer:"+id,uid,target,amount),
+    env.CREDOT_DB.prepare("UPDATE wallets SET balance=balance+?,updated_at=datetime('now') WHERE discord_id=? AND EXISTS(SELECT 1 FROM ledger WHERE id=?)").bind(amount,target,id)
+   ]);
+   const ok=(result?.[1]?.meta?.changes||0)>0;
+   if(!ok) {
+    const current=await env.CREDOT_DB.prepare("SELECT balance FROM wallets WHERE discord_id=?").bind(uid).first();
+    return Response.json({type:4,data:{content:"رصيدك غير كافٍ. رصيدك الحالي **"+(current?.balance||0).toLocaleString("en-US")+" CR**.",flags:64}});
+   }
+   return Response.json({type:4,data:{content:"✅ تم تحويل **"+amount.toLocaleString("en-US")+" CR** إلى "+(recipient.username?"@"+recipient.username:"العضو المحدد")+".",flags:64}});
+  }
+  return Response.json({type:4,data:{content:"استخدم /balance لعرض رصيدك أو /transfer للتحويل.",flags:64}});
+ } catch(e) {
+  return Response.json({type:4,data:{content:"حدث خطأ أثناء تنفيذ العملية. حاول مرة أخرى.",flags:64}});
  }
- if(name==="daily") {
-  const today=new Date().toISOString().slice(0,10), id=crypto.randomUUID();
-  const result=await env.CREDOT_DB.batch([
-   env.CREDOT_DB.prepare("INSERT OR IGNORE INTO daily_claims(discord_id,claim_date) VALUES(?,?)").bind(uid,today),
-   env.CREDOT_DB.prepare("INSERT INTO ledger(id,idempotency_key,from_discord_id,to_discord_id,amount,kind,reference) SELECT ?,?,?,?,100,'grant','daily' WHERE changes()=1").bind(id,"daily:"+uid+":"+today,null,uid),
-   env.CREDOT_DB.prepare("UPDATE wallets SET balance=balance+100,updated_at=datetime('now') WHERE discord_id=? AND EXISTS(SELECT 1 FROM ledger WHERE id=?)").bind(uid,id)
-  ]);
-  const claimed=(result?.[1]?.meta?.changes||0)>0;
-  const w=await env.CREDOT_DB.prepare("SELECT balance FROM wallets WHERE discord_id=?").bind(uid).first();
-  return Response.json({type:4,data:{content:claimed?"استلمت 100 CR! رصيدك الآن **"+w.balance+" CR**":"استلمت مكافأة اليوم مسبقاً. رصيدك **"+(w?.balance||0)+" CR**",flags:64}});
- }
- if(name==="transfer") {
-  const opts=i.data.options||[], target=opts.find(x=>x.name==="member")?.value, amount=Number(opts.find(x=>x.name==="amount")?.value);
-  if(!target||!Number.isSafeInteger(amount)||amount<1||amount>1000000||target===uid) return Response.json({type:4,data:{content:"بيانات التحويل غير صحيحة. الحد 1 إلى 1,000,000 CR.",flags:64}});
-  const member=opts.find(x=>x.name==="member")?.user;
-  await env.CREDOT_DB.prepare("INSERT INTO users(discord_id,username) VALUES(?,?) ON CONFLICT(discord_id) DO NOTHING").bind(target,member?.username||"").run();
-  await env.CREDOT_DB.prepare("INSERT INTO wallets(discord_id,balance) VALUES(?,0) ON CONFLICT(discord_id) DO NOTHING").bind(target).run();
-  const id=crypto.randomUUID(), idem="transfer:"+id;
-  const result=await env.CREDOT_DB.batch([
-   env.CREDOT_DB.prepare("UPDATE wallets SET balance=balance-?,updated_at=datetime('now') WHERE discord_id=? AND balance>=?").bind(amount,uid,amount),
-   env.CREDOT_DB.prepare("INSERT INTO ledger(id,idempotency_key,from_discord_id,to_discord_id,amount,kind) SELECT ?,?,?,?,?,'transfer' WHERE changes()=1").bind(id,idem,uid,target,amount),
-   env.CREDOT_DB.prepare("UPDATE wallets SET balance=balance+?,updated_at=datetime('now') WHERE discord_id=? AND EXISTS(SELECT 1 FROM ledger WHERE id=?)").bind(amount,target,id)
-  ]);
-  const ok=(result?.[1]?.meta?.changes||0)>0;
-  return Response.json({type:4,data:{content:ok?"تم تحويل **"+amount+" CR** بنجاح.":"رصيدك غير كافٍ لإتمام التحويل.",flags:64}});
- }
- return Response.json({type:4,data:{content:"الأمر غير معروف.",flags:64}});
 }
 async function ensureCommands(env) {
  if (!env.DISCORD_BOT_TOKEN || !env.DISCORD_CLIENT_ID) return {ok:false,reason:"missing_discord_credentials"};
  const commands=[
-  {name:"balance",description:"عرض رصيد محفظتك"},
-  {name:"daily",description:"استلام مكافأتك اليومية"},
+  {name:"balance",description:"عرض رصيدك ومكافأة البداية"},
   {name:"transfer",description:"تحويل CR إلى عضو",options:[
-   {type:6,name:"member",description:"المستلم",required:true},
-   {type:4,name:"amount",description:"عدد CR",required:true,min_value:1,max_value:1000000}
+   {type:6,name:"member",description:"اختر العضو المستلم",required:true},
+   {type:4,name:"amount",description:"عدد CR المراد تحويله",required:true,min_value:1,max_value:1000000}
   ]}
  ];
  const res=await fetch("https://discord.com/api/v10/applications/"+env.DISCORD_CLIENT_ID+"/commands",{
