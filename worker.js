@@ -85,6 +85,7 @@ async function ensureCommands(env) {
  return {ok:true,count:Array.isArray(registered)?registered.length:commands.length,names:Array.isArray(registered)?registered.map(x=>x.name):commands.map(x=>x.name)};
 }
 
+const headers=(origin)=>({"Access-Control-Allow-Origin":ORIGIN,"Access-Control-Allow-Methods":"GET,POST,OPTIONS","Access-Control-Allow-Headers":"Content-Type,Authorization","Vary":"Origin","Cache-Control":"no-store"});
 const apiJson=(data,status=200)=>Response.json(data,{status,headers:headers(ORIGIN)});
 async function sha256(v){const d=await crypto.subtle.digest("SHA-256",new TextEncoder().encode(v));return [...new Uint8Array(d)].map(x=>x.toString(16).padStart(2,"0")).join("")}
 const randomWebToken=()=>{const a=new Uint8Array(32);crypto.getRandomValues(a);return btoa(String.fromCharCode(...a)).replace(/\+/g,"-").replace(/\//g,"_").replace(/=+$/,"")};
