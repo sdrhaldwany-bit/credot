@@ -76,9 +76,9 @@ async function ensureCommands(env) {
  });
  const raw=await res.text();
  if(!res.ok) {
-  let detail="Discord rejected command registration";
-  try { const data=JSON.parse(raw); detail=data.message||detail; } catch {}
-  return {ok:false,status:res.status,error:detail};
+  let detail="Discord rejected command registration", validation=null;
+  try { const data=JSON.parse(raw); detail=data.message||detail; validation=data.errors||null; } catch {}
+  return {ok:false,status:res.status,error:detail,validation};
  }
  let registered=[];
  try { registered=JSON.parse(raw); } catch {}
